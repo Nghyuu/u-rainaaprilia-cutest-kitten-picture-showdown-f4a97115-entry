@@ -1,297 +1,169 @@
-// Grey tabby kitten peeking out of a cardboard box — procedural picture.
-// Draws one 1024x1024 PNG into $MAKEFUN_OUTPUT_DIR/entry.png using only
-// the Node standard library. Every pixel is computed in code: warm morning
-// light, a cream blanket, a cardboard box, a red yarn ball, and a little
-// grey tabby with big green-gold eyes, a pink nose and whiskers.
+// Cream Kitten in a Teacup — procedural 1024x1024 PNG, Node 22 stdlib only.
+// A tiny cream kitten with big round blue eyes sits inside a large pale-blue
+// teacup on a kitchen table: warm morning light, soft steam curls, a small
+// red yarn ball beside the cup on a gingham cloth. Every pixel is computed
+// in code — shapes, gradients and soft shading. PNG encoding is hand-rolled.
 import { mkdirSync, writeFileSync, chmodSync } from "node:fs";
 import { deflateSync } from "node:zlib";
-import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+void SCRIPT_DIR;
 
 const W = 1024;
 const H = 1024;
 const MAX_BYTES = 1048576;
 
-// ---------------------------------------------------------------------------
-// Small numeric helpers
-// ---------------------------------------------------------------------------
-function clamp(v: number, lo: number, hi: number): number {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
-// Smoothstep edge: 0 below a, 1 above b, smooth between.
-function sstep(a: number, b: number, x: number): number {
-  const t = clamp((x - a) / (b - a), 0, 1);
-  return t * t * (3 - 2 * t);
-}
-// Deterministic hash noise in [0, 1) for a pixel — stable across runs.
-function hash2(x: number, y: number): number {
-  let h = (x * 374761393 + y * 668265263) | 0;
-  h = (h ^ (h >> 13)) | 0;
-  h = Math.imul(h, 1274126177);
-  h = (h ^ (h >> 16)) >>> 0;
-  return h / 4294967296;
-}
-
-// ---------------------------------------------------------------------------
-// PNG writing (hand-rolled: IHDR, IDAT with zlib deflate, IEND, CRC32)
-// ---------------------------------------------------------------------------
+// ---------- PNG encoding (hand-rolled CRC32 + zlib) ----------
 const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
+  const t = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
+    t[n] = c >>> 0;
   }
-  return table;
+  return t;
 })();
 
-function crc32(buf: Buffer): number {
+function crc32(data: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4);
   len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, "ascii");
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([len, body, crc]);
 }
 
-function encodePng(rgb: Uint8Array, width: number, height: number): Buffer {
+function encodePNG(rgb: Uint8Array, w: number, h: number): Buffer {
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
   ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type: truecolour RGB
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
-  // Raw scanlines, filter byte 0 (None) at the start of each row.
-  const raw = Buffer.alloc(height * (1 + width * 3));
-  for (let y = 0; y < height; y++) {
-    raw[y * (1 + width * 3)] = 0;
-    raw.set(rgb.subarray(y * width * 3, (y + 1) * width * 3), y * (1 + width * 3) + 1);
+  ihdr[9] = 2; // colour type RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const raw = Buffer.alloc(h * (1 + w * 3));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 3)] = 0; // filter: none
+    raw.set(rgb.subarray(y * w * 3, (y + 1) * w * 3), y * (1 + w * 3) + 1);
   }
-  const idat = deflateSync(raw, { level: 9 });
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    sig,
     pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", idat),
+    pngChunk("IDAT", deflateSync(raw, { level: 9 })),
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
-// ---------------------------------------------------------------------------
-// Pixel buffer + blending helpers
-// ---------------------------------------------------------------------------
-const px = new Uint8Array(W * H * 3);
+// ---------- Canvas ----------
+type RGB = [number, number, number];
+const buf = new Uint8Array(W * H * 3);
 
-// "Over" blend of a colour with coverage a (0..1) onto pixel (x, y).
-function paint(x: number, y: number, r: number, g: number, b: number, a: number): void {
-  if (a <= 0 || x < 0 || x >= W || y < 0 || y >= H) return;
-  const i = (y * W + x) * 3;
-  if (a >= 1) {
-    px[i] = r;
-    px[i + 1] = g;
-    px[i + 2] = b;
-    return;
+function clamp255(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function mix(c1: RGB, c2: RGB, t: number): RGB {
+  return [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
+}
+
+// Smoothstep: 0 at/below a, 1 at/above b.
+function sstep(a: number, b: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+
+// Blend colour c over pixel (x,y) with coverage a (0..1).
+function px(x: number, y: number, c: RGB, a: number): void {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  if (xi < 0 || yi < 0 || xi >= W || yi >= H || a <= 0) return;
+  if (a > 1) a = 1;
+  const i = (yi * W + xi) * 3;
+  buf[i] = clamp255(buf[i] * (1 - a) + c[0] * a);
+  buf[i + 1] = clamp255(buf[i + 1] * (1 - a) + c[1] * a);
+  buf[i + 2] = clamp255(buf[i + 2] * (1 - a) + c[2] * a);
+}
+
+// Coverage of a point at signed distance d (px) outside a shape edge:
+// 1 well inside, fading to 0 over ~1.5 px outside.
+function edgeCov(dPx: number): number {
+  return 1 - sstep(0, 1.5, dPx);
+}
+
+// Filled ellipse with a soft anti-aliased rim.
+function ellipse(cx: number, cy: number, rx: number, ry: number, c: RGB, a = 1): void {
+  const x0 = Math.max(0, Math.floor(cx - rx - 2));
+  const x1 = Math.min(W - 1, Math.ceil(cx + rx + 2));
+  const y0 = Math.max(0, Math.floor(cy - ry - 2));
+  const y1 = Math.min(H - 1, Math.ceil(cy + ry + 2));
+  const rMin = Math.min(rx, ry);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = (x + 0.5 - cx) / rx;
+      const dy = (y + 0.5 - cy) / ry;
+      const d = Math.sqrt(dx * dx + dy * dy) - 1;
+      px(x, y, c, a * edgeCov(d * rMin));
+    }
   }
-  px[i] = px[i] + (r - px[i]) * a;
-  px[i + 1] = px[i + 1] + (g - px[i + 1]) * a;
-  px[i + 2] = px[i + 2] + (b - px[i + 2]) * a;
 }
 
-// Normalised distance to an ellipse centre: <= 1 means inside.
-function ell(x: number, y: number, cx: number, cy: number, rx: number, ry: number): number {
-  const dx = (x - cx) / rx;
-  const dy = (y - cy) / ry;
-  return Math.sqrt(dx * dx + dy * dy);
+function circle(cx: number, cy: number, r: number, c: RGB, a = 1): void {
+  ellipse(cx, cy, r, r, c, a);
 }
 
-// Distance from point (x, y) to segment (x1,y1)-(x2,y2).
+// Filled triangle with a soft edge (barycentric coverage).
+function tri(p1: [number, number], p2: [number, number], p3: [number, number], c: RGB, a = 1): void {
+  const x0 = Math.max(0, Math.floor(Math.min(p1[0], p2[0], p3[0]) - 2));
+  const x1 = Math.min(W - 1, Math.ceil(Math.max(p1[0], p2[0], p3[0]) + 2));
+  const y0 = Math.max(0, Math.floor(Math.min(p1[1], p2[1], p3[1]) - 2));
+  const y1 = Math.min(H - 1, Math.ceil(Math.max(p1[1], p2[1], p3[1]) + 2));
+  const d = (p2[1] - p3[1]) * (p1[0] - p3[0]) + (p3[0] - p2[0]) * (p1[1] - p3[1]);
+  if (Math.abs(d) < 1e-9) return;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const fx = x + 0.5, fy = y + 0.5;
+      const w1 = ((p2[1] - p3[1]) * (fx - p3[0]) + (p3[0] - p2[0]) * (fy - p3[1])) / d;
+      const w2 = ((p3[1] - p1[1]) * (fx - p3[0]) + (p1[0] - p3[0]) * (fy - p3[1])) / d;
+      const w3 = 1 - w1 - w2;
+      const m = Math.min(w1, w2, w3);
+      px(x, y, c, a * edgeCov(-m * 260));
+    }
+  }
+}
+
+// Thick soft line (a capsule) between two points.
+function thickLine(x1: number, y1: number, x2: number, y2: number, wdt: number, c: RGB, a = 1): void {
+  const steps = Math.ceil(Math.hypot(x2 - x1, y2 - y1)) + 1;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    circle(lerp(x1, x2, t), lerp(y1, y2, t), wdt / 2, c, a);
+  }
+}
+
+// Distance from a point to a line segment.
 function segDist(x: number, y: number, x1: number, y1: number, x2: number, y2: number): number {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
+  const dx = x2 - x1, dy = y2 - y1;
   const len2 = dx * dx + dy * dy;
   let t = len2 === 0 ? 0 : ((x - x1) * dx + (y - y1) * dy) / len2;
-  t = clamp(t, 0, 1);
-  const px2 = x1 + t * dx;
-  const py2 = y1 + t * dy;
-  return Math.hypot(x - px2, y - py2);
+  t = Math.min(1, Math.max(0, t));
+  return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
 }
 
-// Soft disc: 1 inside radius r, fading to 0 at r + feather.
-function disc(x: number, y: number, cx: number, cy: number, r: number, feather: number): number {
-  const d = Math.hypot(x - cx, y - cy);
-  return 1 - sstep(r - feather, r + feather, d);
-}
-
-// Soft ellipse mask: 1 well inside, 0 outside, feathered rim.
-function ellMask(x: number, y: number, cx: number, cy: number, rx: number, ry: number, feather: number): number {
-  const d = ell(x, y, cx, cy, rx, ry);
-  return 1 - sstep(1 - feather, 1 + feather, d);
-}
-
-// ---------------------------------------------------------------------------
-// Scene layer 1: warm wall, morning window light, cream blanket
-// ---------------------------------------------------------------------------
-function paintWall(x: number, y: number): void {
-  // Vertical gradient: pale honey at the top, deeper warm cream lower down.
-  const t = y / H;
-  let r = lerp(250, 238, t);
-  let g = lerp(232, 205, t);
-  let b = lerp(198, 164, t);
-  // Soft round glow of morning sun through a window, upper left.
-  const glow = disc(x, y, 190, 130, 330, 260);
-  r = lerp(r, 255, glow * 0.55);
-  g = lerp(g, 246, glow * 0.55);
-  b = lerp(b, 214, glow * 0.55);
-  // Gentle vignette so the middle of the picture stays the brightest part.
-  const vig = ell(x, y, W / 2, H * 0.46, 760, 640);
-  const v = 1 - 0.10 * sstep(0.75, 1.15, vig);
-  paint(x, y, r * v, g * v, b * v, 1);
-}
-
-// Wavy top edge of the folded blanket the box sits on.
-function blanketTop(x: number): number {
-  return 872 + 10 * Math.sin(x / 95) + 5 * Math.sin(x / 37 + 1.7);
-}
-
-function paintBlanket(x: number, y: number): void {
-  const top = blanketTop(x);
-  if (y < top) return;
-  const depth = (y - top) / (H - top);
-  let r = lerp(246, 228, depth);
-  let g = lerp(232, 206, depth);
-  let b = lerp(205, 172, depth);
-  // Faint woven stripes running across the blanket.
-  const weave = 0.5 + 0.5 * Math.sin(y * 0.55);
-  const w = 1 - 0.05 * weave;
-  // A soft shadow where the blanket meets the wall, right under its fold.
-  const foldShade = 1 - 0.16 * (1 - sstep(0, 26, y - top));
-  paint(x, y, r * w * foldShade, g * w * foldShade, b * w * foldShade, 1);
-}
-
-// ---------------------------------------------------------------------------
-// Scene layer 2: the cardboard box (front face, side, open flaps, tape)
-// ---------------------------------------------------------------------------
-const BOX_L = 176;
-const BOX_R = 716;
-const BOX_T = 648; // top rim of the front face
-const BOX_B = 892; // bottom edge, resting on the blanket
-
-function paintBox(x: number, y: number): void {
-  // Soft shadow the box casts on the blanket.
-  const sh = ellMask(x, y, 446, 906, 330, 34, 0.25);
-  if (sh > 0) paint(x, y, 120, 92, 58, sh * 0.28);
-
-  // Front face: warm kraft brown, a touch lighter toward the top rim
-  // where the morning light catches it.
-  if (x >= BOX_L && x <= BOX_R && y >= BOX_T && y <= BOX_B) {
-    const t = (y - BOX_T) / (BOX_B - BOX_T);
-    let r = lerp(196, 172, t);
-    let g = lerp(150, 126, t);
-    let b = lerp(96, 76, t);
-    // Faint vertical corrugation lines in the cardboard.
-    const corr = 0.5 + 0.5 * Math.sin(x * 0.35);
-    const f = 1 - 0.045 * corr;
-    // A strip of packing tape down the middle, slightly glossy.
-    if (Math.abs(x - 446) < 26) {
-      r = lerp(r, 214, 0.55);
-      g = lerp(g, 186, 0.55);
-      b = lerp(b, 138, 0.55);
-    }
-    // Darker rim line along the very top edge of the front face.
-    const rim = 1 - 0.35 * (1 - sstep(0, 7, y - BOX_T));
-    paint(x, y, r * f * rim, g * f * rim, b * f * rim, 1);
-  }
-
-  // Left side panel, a shade darker, catching less light.
-  if (x >= BOX_L - 62 && x < BOX_L && y >= BOX_T + 26 && y <= BOX_B - 8) {
-    const t = (y - BOX_T) / (BOX_B - BOX_T);
-    const r = lerp(168, 146, t);
-    const g = lerp(126, 106, t);
-    const b = lerp(78, 62, t);
-    paint(x, y, r, g, b, 1);
-  }
-
-  // Open back flap sticking up behind the kitten, tilted to the left.
-  if (y >= 560 && y <= BOX_T + 4 && x >= 196 && x <= 560) {
-    const lean = (BOX_T - y) * 0.22;
-    if (x >= 196 + lean && x <= 560 + lean) {
-      const t = (y - 560) / (BOX_T - 560);
-      paint(x, y, lerp(206, 188, t), lerp(162, 142, t), lerp(106, 90, t), 1);
-    }
-  }
-  // Open right flap, folded outward.
-  if (y >= BOX_T - 4 && y <= BOX_T + 66 && x >= BOX_R - 8 && x <= BOX_R + 96) {
-    const drop = (x - BOX_R) * 0.5;
-    if (y >= BOX_T + drop - 4 && y <= BOX_T + drop + 26) {
-      paint(x, y, 178, 134, 82, 1);
-    }
-  }
-  // Dark inside of the box, a thin band just under the top rim where the
-  // kitten sits — gives the peek-out its depth.
-  if (x >= BOX_L + 8 && x <= BOX_R - 8 && y >= BOX_T - 26 && y < BOX_T) {
-    const inner = 1 - sstep(BOX_T - 26, BOX_T - 4, y);
-    paint(x, y, 96, 68, 40, inner * 0.85);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Scene layer 3: the red yarn ball beside the box, with a loose strand
-// ---------------------------------------------------------------------------
-const YARN_CX = 806;
-const YARN_CY = 836;
-const YARN_R = 78;
-
-function paintYarn(x: number, y: number): void {
-  // Loose strand curving from the ball toward the box, drawn first.
-  const strand =
-    segDist(x, y, 736, 872, 668, 900) < 5 ||
-    segDist(x, y, 668, 900, 596, 884) < 5;
-  if (strand) paint(x, y, 178, 52, 44, 0.95);
-
-  // The ball itself: deep red, lit from the upper left.
-  const d = ell(x, y, YARN_CX, YARN_CY, YARN_R, YARN_R);
-  if (d > 1.06) return;
-  const m = 1 - sstep(0.92, 1.04, d);
-  const lx = (x - YARN_CX) / YARN_R;
-  const ly = (y - YARN_CY) / YARN_R;
-  const light = clamp(0.72 + 0.38 * (0.7 * (1 - lx) * 0.6 + 0.7 * (1 - ly) * 0.6), 0.55, 1.15);
-  let r = 196 * light;
-  let g = 62 * light;
-  let b = 48 * light;
-  // Wound-yarn arcs: darker curved bands wrapping around the ball.
-  const band = Math.sin((x - YARN_CX) * 0.16 + (y - YARN_CY) * 0.10);
-  const band2 = Math.sin((x - YARN_CX) * 0.05 - (y - YARN_CY) * 0.14 + 2.0);
-  const shade = 1 - 0.22 * Math.max(0, band) * 0.5 - 0.18 * Math.max(0, band2) * 0.5;
-  r *= shade;
-  g *= shade;
-  b *= shade;
-  // Soft contact shadow under the ball.
-  paint(x, y, r, g, b, m);
-  const csh = ellMask(x, y, YARN_CX, YARN_CY + YARN_R + 8, YARN_R + 8, 12, 0.3);
-  if (csh > 0 && d > 1) paint(x, y, 120, 92, 58, csh * 0.22);
-}
-
-// ---------------------------------------------------------------------------
-// Scene layer 4: the grey tabby kitten
-// ---------------------------------------------------------------------------
-const HEAD_CX = 446;
-const HEAD_CY = 478;
-const HEAD_RX = 174;
-const HEAD_RY = 154;
-
-// Point-in-triangle test (sign method).
+// Point-in-triangle test.
 function inTri(x: number, y: number, ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean {
   const d1 = (x - bx) * (ay - by) - (ax - bx) * (y - by);
   const d2 = (x - cx) * (by - cy) - (bx - cx) * (y - cy);
@@ -301,182 +173,298 @@ function inTri(x: number, y: number, ax: number, ay: number, bx: number, by: num
   return !(neg && pos);
 }
 
-function paintEar(x: number, y: number, left: boolean): void {
-  const s = left ? -1 : 1;
-  // Outer ear: a soft triangle rising from the head.
-  const ax = HEAD_CX + s * 150;
-  const ay = HEAD_CY - 128;
-  const bx = HEAD_CX + s * 196;
-  const by = HEAD_CY - 252;
-  const cx = HEAD_CX + s * 52;
-  const cy = HEAD_CY - 176;
-  if (!inTri(x, y, ax, ay, bx, by, cx, cy)) return;
-  // Grey fur, a touch darker than the head, lit from the top.
-  const t = clamp((y - (HEAD_CY - 252)) / 130, 0, 1);
-  paint(x, y, lerp(150, 128, t), lerp(156, 134, t), lerp(164, 142, t), 1);
-  // Inner ear: smaller pink triangle tucked inside.
-  const ix = HEAD_CX + s * 148;
-  const iy = HEAD_CY - 148;
-  const jx = HEAD_CX + s * 182;
-  const jy = HEAD_CY - 226;
-  const kx = HEAD_CX + s * 82;
-  const ky = HEAD_CY - 172;
-  if (inTri(x, y, ix, iy, jx, jy, kx, ky)) {
-    paint(x, y, 232, 164, 172, 1);
-  }
-}
+// ---------- Background: warm wall, morning sun, wooden table, gingham cloth ----------
+const TABLE_Y = 640; // where the wooden tabletop begins
 
-function paintEye(x: number, y: number, cx: number, cy: number): void {
-  const d = Math.hypot(x - cx, y - cy);
-  if (d > 42) return;
-  // White of the eye, just a thin rim — the iris fills almost the whole eye.
-  paint(x, y, 250, 246, 238, 1);
-  if (d > 36) return;
-  // Iris: green-gold — golden near the pupil, leaf-green at the rim.
-  const t = d / 36;
-  const gold = 1 - sstep(0.15, 0.75, t);
-  let r = lerp(96, 206, gold);
-  let g = lerp(138, 164, gold);
-  let b = lerp(62, 62, gold);
-  // Fine radial fibres in the iris.
-  const ang = Math.atan2(y - cy, x - cx);
-  const fibre = 0.5 + 0.5 * Math.sin(ang * 26 + d * 0.4);
-  const f = 1 - 0.10 * fibre;
-  paint(x, y, r * f, g * f, b * f, 1);
-  // Tall dark pupil, the classic kitten stare.
-  const pd = ell(x, y, cx, cy, 11, 25);
-  if (pd < 1) paint(x, y, 26, 20, 18, 1 - sstep(0.85, 1, pd));
-  // Two catch-lights: one big, one tiny, upper left — the eyes sparkle.
-  const h1 = disc(x, y, cx - 13, cy - 14, 8, 3);
-  if (h1 > 0) paint(x, y, 255, 255, 255, h1);
-  const h2 = disc(x, y, cx + 12, cy + 12, 3.5, 2);
-  if (h2 > 0) paint(x, y, 255, 255, 255, h2 * 0.8);
-}
-
-function paintKitten(x: number, y: number): void {
-  paintEar(x, y, true);
-  paintEar(x, y, false);
-
-  const d = ell(x, y, HEAD_CX, HEAD_CY, HEAD_RX, HEAD_RY);
-  if (d > 1.02) return;
-  const m = 1 - sstep(0.94, 1.02, d);
-
-  // Grey fur: silvery at the top where the light falls, warmer low down.
-  const lx = (x - HEAD_CX) / HEAD_RX;
-  const ly = (y - HEAD_CY) / HEAD_RY;
-  const light = clamp(1.02 - 0.16 * lx - 0.14 * ly, 0.8, 1.12);
-  let r = 168 * light;
-  let g = 174 * light;
-  let b = 182 * light;
-  // Fine fur streaks: faint, smooth, so the picture stays compressible.
-  const streak = 0.5 + 0.5 * Math.sin(x * 0.9 + y * 0.35 + hash2(x >> 3, y >> 3) * 2);
-  const sf = 1 - 0.035 * streak;
-  r *= sf;
-  g *= sf;
-  b *= sf;
-  // Tabby stripes on the forehead: soft dark bands fanning from the crown.
-  if (y < HEAD_CY - 58 && Math.abs(x - HEAD_CX) < 118) {
-    const band = Math.sin((x - HEAD_CX) * 0.085);
-    const stripe = Math.max(0, band) * (1 - Math.abs(x - HEAD_CX) / 130);
-    const depth = 0.30 * stripe * (1 - sstep(HEAD_CY - 130, HEAD_CY - 58, y));
-    r *= 1 - depth;
-    g *= 1 - depth;
-    b *= 1 - depth;
-  }
-  // Cheek stripes: short diagonal marks on both cheeks.
-  for (const s of [-1, 1]) {
-    const cxp = HEAD_CX + s * 118;
-    const cyp = HEAD_CY + 18;
-    const along = (x - cxp) * 0.7 * s + (y - cyp) * 0.7;
-    const across = (x - cxp) * 0.7 - (y - cyp) * 0.7 * s;
-    if (Math.abs(across) < 34 && along > -8 && along < 66) {
-      const stripe = Math.max(0, Math.sin(along * 0.32)) * (1 - Math.abs(across) / 34);
-      const depth = 0.22 * stripe;
-      r *= 1 - depth;
-      g *= 1 - depth;
-      b *= 1 - depth;
+function paintBackground(): void {
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (y < TABLE_Y) {
+        // Wall: pale honey at the top, deeper warm cream lower down.
+        const t = y / TABLE_Y;
+        let c: RGB = mix([252, 236, 205], [240, 208, 168], t);
+        // Soft round glow of morning sun through a window, upper left.
+        const gd = Math.hypot(x - 180, y - 120);
+        const glow = 1 - sstep(60, 420, gd);
+        c = mix(c, [255, 248, 220], glow * 0.55);
+        // Gentle vignette so the centre stays brightest.
+        const vig = Math.hypot((x - 512) / 780, (y - 460) / 660);
+        const v = 1 - 0.09 * sstep(0.8, 1.2, vig);
+        px(x, y, [c[0] * v, c[1] * v, c[2] * v], 1);
+      } else {
+        // Wooden table: warm honey-brown planks, darker toward the bottom.
+        const t = (y - TABLE_Y) / (H - TABLE_Y);
+        let c: RGB = mix([196, 148, 96], [168, 118, 72], t);
+        // Faint plank seams.
+        const seam = 1 - 0.10 * (1 - sstep(0, 3, Math.abs(((y - TABLE_Y) % 96) - 48) - 45));
+        c = [c[0] * seam, c[1] * seam, c[2] * seam];
+        px(x, y, c, 1);
+      }
     }
   }
-  paint(x, y, r, g, b, m);
-
-  // Cream muzzle patch under the nose, where the fur turns pale.
-  const muz = ellMask(x, y, HEAD_CX, HEAD_CY + 84, 96, 52, 0.25);
-  if (muz > 0) paint(x, y, 232, 226, 216, muz * 0.85);
-
-  // Rosy blush on both cheeks.
-  for (const s of [-1, 1]) {
-    const bl = disc(x, y, HEAD_CX + s * 108, HEAD_CY + 62, 26, 16);
-    if (bl > 0) paint(x, y, 238, 178, 176, bl * 0.35);
+  // Gingham cloth on the table: pale blue and white checks, soft and light.
+  const clothTop = 700;
+  for (let y = clothTop; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const cx = Math.floor(x / 64) % 2;
+      const cy = Math.floor((y - clothTop) / 64) % 2;
+      const blue = cx === cy; // checkerboard
+      const base: RGB = blue ? [196, 216, 236] : [248, 250, 252];
+      // Fade the cloth in at its top edge and shade it under the cup.
+      const fade = sstep(clothTop, clothTop + 26, y);
+      px(x, y, base, 0.85 * fade);
+    }
   }
+  // Soft shadow the cup casts on the cloth.
+  ellipse(512, 912, 330, 42, [120, 92, 60], 0.20);
+  // Wavy top edge of the cloth where it meets the bare wood.
+  for (let x = 0; x < W; x++) {
+    const edge = 700 + 6 * Math.sin(x / 110) + 3 * Math.sin(x / 41 + 1.3);
+    for (let y = Math.floor(edge) - 2; y <= Math.floor(edge) + 2; y++) {
+      px(x, y, [236, 242, 248], 0.5);
+    }
+  }
+}
 
-  // The eyes — big, round, green-gold, looking straight at you.
-  paintEye(x, y, HEAD_CX - 68, HEAD_CY - 8);
-  paintEye(x, y, HEAD_CX + 68, HEAD_CY - 8);
+// ---------- Teacup and saucer ----------
+const CUP_CX = 512;
+const CUP_RIM_Y = 560; // top rim of the cup
+const CUP_BOT_Y = 872; // bottom of the cup body
+const CUP_RX = 218; // half-width at the rim
+
+function paintSaucer(): void {
+  // Saucer: a wide pale-blue ellipse under the cup, with a thin rim ring.
+  ellipse(CUP_CX, 892, 300, 46, [178, 206, 232], 1);
+  ellipse(CUP_CX, 888, 300, 42, [196, 220, 240], 1);
+  ellipse(CUP_CX, 888, 236, 30, [160, 192, 224], 1);
+  ellipse(CUP_CX, 886, 236, 26, [188, 214, 238], 1);
+}
+
+function paintTeacup(): void {
+  // Cup body: a soft trapezoid with rounded bottom, pale blue, lit from the left.
+  // Draw as stacked ellipses narrowing toward the base.
+  for (let y = CUP_RIM_Y; y <= CUP_BOT_Y; y++) {
+    const t = (y - CUP_RIM_Y) / (CUP_BOT_Y - CUP_RIM_Y);
+    const halfW = lerp(CUP_RX, 128, Math.pow(t, 0.8));
+    const cy = y;
+    const light = 1.06 - 0.18 * t - 0.10 * 0; // slightly darker toward the base
+    const c: RGB = [186 * light, 212 * light, 234 * light];
+    for (let x = Math.floor(CUP_CX - halfW); x <= Math.ceil(CUP_CX + halfW); x++) {
+      const d = Math.abs(x + 0.5 - CUP_CX) / halfW;
+      px(x, cy, c, edgeCov(d - 1 > 0 ? (d - 1) * halfW : -1) * 1);
+    }
+  }
+  // Rounded bottom of the cup.
+  ellipse(CUP_CX, CUP_BOT_Y - 4, 130, 34, [178, 206, 230], 1);
+  // A thin darker band just under the rim, and a delicate gold rim line.
+  for (let x = Math.floor(CUP_CX - CUP_RX); x <= Math.ceil(CUP_CX + CUP_RX); x++) {
+    const d = Math.abs(x + 0.5 - CUP_CX) / CUP_RX;
+    if (d <= 1) {
+      px(x, CUP_RIM_Y + 12, [168, 196, 222], 0.8);
+      px(x, CUP_RIM_Y + 2, [226, 190, 120], 0.9);
+    }
+  }
+  // Handle: a thick pale-blue arc on the right side, its ends tucked
+  // into the cup body so it reads as attached.
+  for (let a = -1.45; a <= 1.45; a += 0.03) {
+    const hx = CUP_CX + 176 + Math.cos(a) * 58;
+    const hy = 700 + Math.sin(a) * 58;
+    circle(hx, hy, 13, [182, 210, 234], 1);
+  }
+  // The dark tea surface inside the rim, behind the kitten.
+  ellipse(CUP_CX, CUP_RIM_Y + 6, CUP_RX - 8, 26, [96, 66, 44], 1);
+  ellipse(CUP_CX, CUP_RIM_Y + 4, CUP_RX - 14, 20, [122, 86, 58], 1);
+  // A tiny flower painted on the cup front.
+  circle(CUP_CX - 40, 770, 10, [240, 150, 170], 0.9);
+  circle(CUP_CX - 28, 758, 10, [240, 150, 170], 0.9);
+  circle(CUP_CX - 52, 758, 10, [240, 150, 170], 0.9);
+  circle(CUP_CX - 40, 752, 10, [240, 150, 170], 0.9);
+  circle(CUP_CX - 40, 762, 6, [250, 214, 90], 0.95);
+}
+
+// ---------- Steam curls ----------
+function paintSteam(): void {
+  // Three soft S-shaped curls rising from the cup, drawn as fading dots.
+  const curls: Array<[number, number, number]> = [
+    [452, 470, 46],
+    [512, 452, 58],
+    [572, 470, 46],
+  ];
+  for (const [bx, baseY, amp] of curls) {
+    for (let s = 0; s <= 1.0001; s += 0.004) {
+      const y = baseY - s * 210;
+      const x = bx + Math.sin(s * Math.PI * 2.2) * amp * s;
+      const fade = (1 - s) * 0.34;
+      circle(x, y, 13 + s * 16, [255, 252, 246], fade);
+    }
+  }
+}
+
+// ---------- The cream kitten ----------
+const HEAD_CX = 512;
+const HEAD_CY = 400;
+const HEAD_RX = 168;
+const HEAD_RY = 150;
+
+function paintEar(left: boolean): void {
+  const s = left ? -1 : 1;
+  // Outer ear: a soft triangle rising from the head, warm golden-cream
+  // so it stands out against the pale wall behind it.
+  tri(
+    [HEAD_CX + s * 138, HEAD_CY - 118],
+    [HEAD_CX + s * 186, HEAD_CY - 244],
+    [HEAD_CX + s * 44, HEAD_CY - 168],
+    [234, 202, 160],
+    1
+  );
+  // Inner ear: a smaller pink triangle tucked inside.
+  tri(
+    [HEAD_CX + s * 136, HEAD_CY - 138],
+    [HEAD_CX + s * 170, HEAD_CY - 214],
+    [HEAD_CX + s * 74, HEAD_CY - 164],
+    [238, 168, 176],
+    1
+  );
+}
+
+function paintEye(cx: number, cy: number): void {
+  // Big round blue eye, looking straight at the viewer.
+  circle(cx, cy, 40, [250, 248, 240], 1);
+  circle(cx, cy, 35, [66, 134, 196], 1);
+  // Iris: deeper blue at the rim, bright sky-blue near the pupil.
+  circle(cx, cy, 26, [86, 158, 216], 1);
+  circle(cx, cy, 17, [110, 182, 232], 1);
+  // Fine radial fibres in the iris.
+  for (let a = 0; a < Math.PI * 2; a += 0.22) {
+    thickLine(cx + Math.cos(a) * 10, cy + Math.sin(a) * 10, cx + Math.cos(a) * 26, cy + Math.sin(a) * 26, 1.6, [70, 140, 205], 0.5);
+  }
+  // Round dark pupil.
+  circle(cx, cy, 12, [24, 24, 30], 1);
+  // Two catch-lights, upper left — the eyes sparkle.
+  circle(cx - 12, cy - 13, 8, [255, 255, 255], 1);
+  circle(cx + 11, cy + 11, 3.5, [255, 255, 255], 0.85);
+}
+
+function paintKitten(): void {
+  paintEar(true);
+  paintEar(false);
+
+  // Head: a big soft cream circle, slightly tilted by drawing it a touch
+  // wider on the left — the tilt reads in the ears, eyes and whiskers.
+  ellipse(HEAD_CX, HEAD_CY, HEAD_RX, HEAD_RY, [250, 232, 200], 1);
+  // Warm shading: golden light from the upper left, softer cream low down.
+  for (let y = HEAD_CY - HEAD_RY; y <= HEAD_CY + HEAD_RY; y++) {
+    for (let x = HEAD_CX - HEAD_RX; x <= HEAD_CX + HEAD_RX; x++) {
+      const dx = (x + 0.5 - HEAD_CX) / HEAD_RX;
+      const dy = (y + 0.5 - HEAD_CY) / HEAD_RY;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d > 1) continue;
+      const light = 1.05 - 0.10 * dx - 0.08 * dy;
+      const c: RGB = [250 * light, 232 * light, 200 * light];
+      // Faint cream fur streaks, smooth so the PNG stays small.
+      const streak = 0.5 + 0.5 * Math.sin(x * 0.8 + y * 0.3);
+      const sf = 1 - 0.02 * streak;
+      px(x, y, [c[0] * sf, c[1] * sf, c[2] * sf], 1);
+    }
+  }
+  // Pale forehead patch and cheek fluff.
+  ellipse(HEAD_CX, HEAD_CY - 96, 74, 34, [254, 242, 216], 0.7);
+  ellipse(HEAD_CX - 128, HEAD_CY + 52, 46, 30, [254, 242, 216], 0.6);
+  ellipse(HEAD_CX + 128, HEAD_CY + 52, 46, 30, [254, 242, 216], 0.6);
+  // Rosy blush on both cheeks.
+  circle(HEAD_CX - 104, HEAD_CY + 66, 24, [240, 180, 176], 0.35);
+  circle(HEAD_CX + 104, HEAD_CY + 66, 24, [240, 180, 176], 0.35);
+
+  // The eyes — big, round, blue, straight at you.
+  paintEye(HEAD_CX - 64, HEAD_CY - 12);
+  paintEye(HEAD_CX + 64, HEAD_CY - 12);
 
   // Pink nose: a soft little triangle.
-  if (inTri(x, y, HEAD_CX - 17, HEAD_CY + 58, HEAD_CX + 17, HEAD_CY + 58, HEAD_CX, HEAD_CY + 82)) {
-    paint(x, y, 228, 138, 152, 1);
-  }
+  tri(
+    [HEAD_CX - 18, HEAD_CY + 56],
+    [HEAD_CX + 18, HEAD_CY + 56],
+    [HEAD_CX, HEAD_CY + 82],
+    [232, 140, 154],
+    1
+  );
   // Mouth: a tiny "w" curve under the nose.
-  const m1 = segDist(x, y, HEAD_CX, HEAD_CY + 82, HEAD_CX - 14, HEAD_CY + 96);
-  const m2 = segDist(x, y, HEAD_CX, HEAD_CY + 82, HEAD_CX + 14, HEAD_CY + 96);
-  const mouth = Math.min(m1, m2);
-  if (mouth < 2.4) paint(x, y, 96, 70, 66, 1 - sstep(1.2, 2.4, mouth));
+  thickLine(HEAD_CX, HEAD_CY + 82, HEAD_CX - 15, HEAD_CY + 97, 3, [120, 88, 80], 0.9);
+  thickLine(HEAD_CX, HEAD_CY + 82, HEAD_CX + 15, HEAD_CY + 97, 3, [120, 88, 80], 0.9);
+  // Chin fluff.
+  ellipse(HEAD_CX, HEAD_CY + 112, 40, 18, [254, 244, 222], 0.8);
 
   // Long white whiskers fanning from both cheeks.
   const whiskers: Array<[number, number, number, number]> = [
-    [HEAD_CX - 78, HEAD_CY + 62, HEAD_CX - 218, HEAD_CY + 30],
-    [HEAD_CX - 80, HEAD_CY + 76, HEAD_CX - 214, HEAD_CY + 72],
-    [HEAD_CX - 76, HEAD_CY + 90, HEAD_CX - 200, HEAD_CY + 116],
-    [HEAD_CX + 78, HEAD_CY + 62, HEAD_CX + 218, HEAD_CY + 30],
-    [HEAD_CX + 80, HEAD_CY + 76, HEAD_CX + 214, HEAD_CY + 72],
-    [HEAD_CX + 76, HEAD_CY + 90, HEAD_CX + 200, HEAD_CY + 116],
+    [HEAD_CX - 76, HEAD_CY + 58, HEAD_CX - 216, HEAD_CY + 26],
+    [HEAD_CX - 78, HEAD_CY + 72, HEAD_CX - 212, HEAD_CY + 68],
+    [HEAD_CX - 74, HEAD_CY + 86, HEAD_CX - 198, HEAD_CY + 112],
+    [HEAD_CX + 76, HEAD_CY + 58, HEAD_CX + 216, HEAD_CY + 26],
+    [HEAD_CX + 78, HEAD_CY + 72, HEAD_CX + 212, HEAD_CY + 68],
+    [HEAD_CX + 74, HEAD_CY + 86, HEAD_CX + 198, HEAD_CY + 112],
   ];
   for (const [x1, y1, x2, y2] of whiskers) {
-    const wd = segDist(x, y, x1, y1, x2, y2);
-    if (wd < 1.6) paint(x, y, 250, 246, 238, (1 - sstep(0.7, 1.6, wd)) * 0.9);
+    thickLine(x1, y1, x2, y2, 2.4, [252, 248, 240], 0.9);
   }
 }
 
-// ---------------------------------------------------------------------------
-// Scene layer 5: little paws draped over the box rim, pink pads showing
-// ---------------------------------------------------------------------------
-function paintPaw(x: number, y: number, cx: number, cy: number): void {
-  const d = ell(x, y, cx, cy, 54, 30);
-  if (d > 1.02) return;
-  const m = 1 - sstep(0.9, 1.02, d);
-  const light = clamp(1.04 - 0.10 * ((y - cy) / 30), 0.85, 1.1);
-  paint(x, y, 158 * light, 164 * light, 172 * light, m);
+// Little paws draped over the cup rim, pink pads showing.
+function paintPaw(cx: number, cy: number): void {
+  ellipse(cx, cy, 56, 30, [250, 232, 200], 1);
   // Three little toe beans and one main pad, all pink.
   const toes: Array<[number, number, number, number]> = [
-    [cx - 26, cy + 12, 11, 8],
+    [cx - 27, cy + 12, 11, 8],
     [cx, cy + 16, 11, 8],
-    [cx + 26, cy + 12, 11, 8],
-    [cx, cy - 2, 17, 11],
+    [cx + 27, cy + 12, 11, 8],
+    [cx, cy - 3, 18, 11],
   ];
   for (const [tx, ty, trx, try_] of toes) {
-    const td = ellMask(x, y, tx, ty, trx, try_, 0.3);
-    if (td > 0) paint(x, y, 236, 158, 168, td * 0.95);
+    ellipse(tx, ty, trx, try_, [238, 160, 170], 0.95);
   }
+  // A soft shadow under each paw on the cup.
+  ellipse(cx, cy + 30, 52, 10, [120, 140, 168], 0.25);
 }
 
-// ---------------------------------------------------------------------------
-// Render + entry point
-// ---------------------------------------------------------------------------
-const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+// ---------- Red yarn ball beside the cup ----------
+const YARN_CX = 812;
+const YARN_CY = 836;
+const YARN_R = 76;
 
-function render(): void {
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      paintWall(x, y);
-      paintBlanket(x, y);
-      paintBox(x, y);
-      paintYarn(x, y);
-      paintKitten(x, y);
-      paintPaw(x, y, 330, 656);
-      paintPaw(x, y, 562, 656);
+function paintYarn(): void {
+  // Loose strand curving from the ball toward the cup.
+  thickLine(742, 872, 672, 900, 6, [178, 52, 44], 0.95);
+  thickLine(672, 900, 600, 884, 6, [178, 52, 44], 0.95);
+  // The ball itself: deep red, lit from the upper left.
+  ellipse(YARN_CX, YARN_CY, YARN_R, YARN_R, [198, 62, 48], 1);
+  for (let y = YARN_CY - YARN_R; y <= YARN_CY + YARN_R; y++) {
+    for (let x = YARN_CX - YARN_R; x <= YARN_CX + YARN_R; x++) {
+      const dx = (x + 0.5 - YARN_CX) / YARN_R;
+      const dy = (y + 0.5 - YARN_CY) / YARN_R;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d > 1) continue;
+      const light = 1.12 - 0.34 * dx - 0.26 * dy;
+      let c: RGB = [198 * light, 62 * light, 48 * light];
+      // Wound-yarn arcs: darker curved bands wrapping around the ball.
+      const band = Math.sin((x - YARN_CX) * 0.16 + (y - YARN_CY) * 0.10);
+      const band2 = Math.sin((x - YARN_CX) * 0.05 - (y - YARN_CY) * 0.14 + 2.0);
+      const shade = 1 - 0.20 * Math.max(0, band) - 0.16 * Math.max(0, band2);
+      c = [c[0] * shade, c[1] * shade, c[2] * shade];
+      px(x, y, c, 1);
     }
   }
+  // Soft contact shadow under the ball.
+  ellipse(YARN_CX, YARN_CY + YARN_R + 6, YARN_R + 6, 12, [120, 92, 58], 0.22);
+}
+
+// ---------- Render + entry point ----------
+function render(): void {
+  paintBackground();
+  paintSaucer();
+  paintTeacup();
+  paintSteam(); // behind the kitten: curls frame her, never cover her face
+  paintKitten();
+  paintPaw(392, 566);
+  paintPaw(632, 566);
+  paintYarn();
 }
 
 function main(): void {
@@ -486,7 +474,7 @@ function main(): void {
   }
   mkdirSync(outDir, { recursive: true });
   render();
-  const png = encodePng(px, W, H);
+  const png = encodePNG(buf, W, H);
   if (png.length > MAX_BYTES) {
     throw new Error(`entry.png is ${png.length} bytes, over the 1 MiB cap`);
   }
@@ -495,9 +483,9 @@ function main(): void {
   try {
     chmodSync(outPath, 0o644);
   } catch {
-    // Readability of the file is best-effort; the bytes are already written.
+    // File readability is best-effort; the bytes are already written.
   }
-  console.log(`wrote ${outPath} (${png.length} bytes, ${W}x${H}) from ${SCRIPT_DIR}`);
+  console.log(`wrote ${outPath} (${png.length} bytes, ${W}x${H})`);
 }
 
 main();
